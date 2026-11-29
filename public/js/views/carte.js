@@ -1,6 +1,7 @@
 import { esc, $, toast, loadChurches, churchLabel, arrLabel, km, norm, safeUrl, modal, today, frDate } from "../ui.js";
 import * as store from "../store.js";
 import { cloud } from "../cloud.js";
+import { assisterMesse, idMesse } from "../messe.js";
 
 const F = { q: "", arr: "", horaires: false, pmr: false, fav: false, here: null, hereLabel: "", limit: 40 };
 const ATTR = "© les contributeurs d'<a href=\"https://www.openstreetmap.org/copyright\" target=\"_blank\" rel=\"noopener\">OpenStreetMap</a>";
@@ -176,7 +177,7 @@ export async function eglise(el, [id]) {
   const c = list.find(x => x.id === id);
   if (!c) { el.innerHTML = `<div class="empty">Église introuvable. <a href="#/carte">Retour à la carte</a></div>`; return; }
   const fav = favs().includes(c.id), visit = store.get("visits", c.id), site = safeUrl(c.website);
-  const messeId = "messe-" + today() + "-" + c.id, dejaMesse = store.get("journal", messeId);
+  const messeId = idMesse(c), dejaMesse = store.get("journal", messeId);
   const src = `OpenStreetMap, extraction du ${esc((meta.extractedAt || "").slice(0, 10) || "?")}`;
   el.innerHTML = `
   <section class="hero"><div class="kicker">${esc(arrLabel(c.arr) || "Paris")}</div><h1>${esc(churchLabel(c))}</h1><span class="orn"></span></section>
@@ -210,9 +211,7 @@ export async function eglise(el, [id]) {
   $("#bmesse", el).onclick = async () => {
     const d = today();
     try {
-      if (!store.get("journal", messeId)) await store.put("journal", messeId, { id: messeId, date: d, categorie: "Messe", eglise: churchLabel(c), egliseId: c.id, notes: "", passages: "", reflexions: "", intentions: "" });
-      if (!store.get("visits", c.id)) await store.put("visits", c.id, { churchId: c.id, nom: churchLabel(c), date: d, note: "" });
-      store.prefs.setQuiet("messeEnCours", { date: d, id: messeId, eglise: churchLabel(c) });
+      await assisterMesse(c);
       if (!dejaMesse) toast("Messe enregistrée dans votre journal");
     } catch { toast("Enregistrement impossible"); return; }
     location.hash = "#/missel/" + d;

@@ -10,6 +10,8 @@
 import { esc, $, $$, toast, today, frDate, modal, BTN_SUPPR, brancherSuppression } from "../ui.js";
 import * as store from "../store.js";
 import * as sdb from "../sermon-db.js";
+import { assisterMesse, messeDuJour } from "../messe.js";
+import { loadChurches, churchLabel } from "../ui.js";
 
 const TYPES = { ok: ["✓", "Compris"], q: ["?", "Pas compris"], imp: ["★", "Important"], note: ["✎", "Note"] };
 const hms = s => { s = Math.max(0, Math.round(s || 0)); const h = Math.floor(s / 3600), m = Math.floor(s / 60) % 60, x = s % 60; return (h ? h + ":" : "") + String(m).padStart(h ? 2 : 1, "0") + ":" + String(x).padStart(2, "0"); };
@@ -62,13 +64,15 @@ window.addEventListener("hashchange", pastille);
 const avantFermeture = e => { if (R.actif) { e.preventDefault(); e.returnValue = ""; } };
 
 async function demarrer(opts) {
-  const flux = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
+  // Son brut : la réduction de bruit, l'annulation d'écho et le volume automatique du téléphone sont faits pour une voix à 20 cm ;
+  // à l'église (voix lointaine, au micro, avec résonance), ils effacent la parole. On les coupe.
+  const flux = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false, channelCount: 1 } });
   try { await navigator.storage?.persist?.(); } catch {}                       // évite que le navigateur efface l'audio pour faire de la place
   const id = "s" + Date.now().toString(36);
-  const s = { id, date: today(), debut: new Date().toISOString(), eglise: opts.eglise || "", predicateur: opts.predicateur || "", accord: true, mime: MIME,
+  const s = { id, date: today(), debut: new Date().toISOString(), eglise: opts.eglise || "", egliseId: opts.egliseId || "", messeId: opts.messeId || "", predicateur: opts.predicateur || "", accord: true, mime: MIME,
     duree: 0, enCours: true, transcription: [], notesTexte: "", ia: {}, passages: [] };
   await sdb.save(s);
-  const rec = new MediaRecorder(flux, MIME ? { mimeType: MIME, audioBitsPerSecond: 32000 } : undefined);
+  const rec = new MediaRecorder(flux, MIME ? { mimeType: MIME, audioBitsPerSecond: 64000 } : undefined);
   rec.ondataavailable = e => { if (e.data && e.data.size) sdb.addChunk(id, e.data).catch(() => toast("⚠ Sauvegarde de l'audio impossible : stockage plein ?")); };
   rec.onerror = () => toast("⚠ L'enregistrement a été interrompu par le téléphone ; l'audio déjà enregistré est conservé.");
   rec.start(5000);                                    // un morceau toutes les 5 s : rien n'est perdu si l'appli se ferme
@@ -298,32 +302,74 @@ function md(t) {
 const secondes = t => t.split(":").map(Number).reduce((a, b) => a * 60 + b, 0);
 
 // ---------------------------------------------------------------- page d'accueil de l'onglet
+// Accueil de l'onglet : uniquement le sermon de la messe choisie aujourd'hui (« J'assiste à la messe ici »)
 export default async function sermon(el, [id]) {
   if (id) return page(el, id);
   if (R.actif) { location.hash = "#/sermon/" + R.id; return; }
-  const mc = store.prefs.get("messeEnCours", null), egliseJour = mc && mc.date === today() ? mc.eglise : "";
+  const mc = messeDuJour();
   const tous = (await Promise.all((await sdb.list().catch(() => [])).map(recuperer))).sort((a, b) => (b.debut || "").localeCompare(a.debut || ""));
+  const duJour = mc && tous.find(s => s.messeId === mc.id);
+  if (duJour) { location.hash = "#/sermon/" + duJour.id; return; }          // un seul sermon par messe : on l'ouvre
   const ok = !!(navigator.mediaDevices?.getUserMedia && window.MediaRecorder);
-  el.innerHTML = `<section class="hero"><div class="kicker">Homélie</div><h1>Sermon</h1><p>J'enregistre → je réécoute → je transcris → je comprends → j'approfondis avec mes notes.</p><span class="orn"></span></section>
-  ${ok ? `<section class="bloc"><h2 class="bloc-t"><span class="num">1</span> Enregistrer un nouveau sermon</h2>
-    <label for="se">Église</label><input id="se" maxlength="200" value="${esc(egliseJour)}">
+  let choix = "";
+  if (!mc) {
+    // églises proposées : favorites puis visitées récemment
+    const eg = (await loadChurches().catch(() => null))?.list || [], par = new Map(eg.map(c => [c.id, c]));
+    const ids = [...new Set([...(store.prefs.get("favEglises", []) || []), ...store.list("visits").sort((a, b) => (b.date || "").localeCompare(a.date || "")).map(v => v.churchId)])].filter(i => par.has(i)).slice(0, 8);
+    choix = `<section class="bloc"><h2 class="bloc-t"><span class="num">1</span> Choisir la messe</h2>
+      <p class="small" style="margin-top:0">Le sermon est rattaché à la messe à laquelle vous assistez aujourd'hui.</p>
+      ${ids.length ? `<div class="row" style="gap:6px">${ids.map(i => `<button class="btn ghost sm" data-eg="${esc(i)}">⛪ ${esc(churchLabel(par.get(i)))}</button>`).join("")}</div>` : ""}
+      <p style="margin:12px 0 0"><a class="btn sm" href="#/carte">Choisir une autre église sur la carte</a></p>
+      <p class="small muted" style="margin:6px 0 0">Sur la carte : touchez l'église, puis « J'assiste à la messe ici », et revenez dans Sermon.</p></section>`;
+    el._eglises = par;
+  }
+  el.innerHTML = `<section class="hero"><div class="kicker">Homélie</div><h1>Sermon du jour</h1><p>${mc ? `Messe du ${esc(frDate(mc.date))} — <strong>${esc(mc.eglise)}</strong>` : "Choisissez d'abord la messe à laquelle vous assistez."}</p><span class="orn"></span></section>
+  ${mc ? `<section class="bloc"><h2 class="bloc-t"><span class="num">1</span> Sermon de cette messe</h2>
     <label for="sp">Prédicateur (facultatif)</label><input id="sp" maxlength="120">
     <label class="field-inline" style="margin-top:12px"><input type="checkbox" id="sa"> Le prédicateur a donné son accord pour l'enregistrement, réservé à mon usage personnel</label>
-    <p class="center" style="margin:14px 0 0"><button class="btn gros" id="sgo" disabled><svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" style="stroke:currentColor;fill:none;stroke-width:1.8;stroke-linecap:round"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0014 0M12 18v3"/></svg> Enregistrer le sermon</button></p>
-    <p class="small muted" style="margin:10px 0 0">L'audio est sauvegardé sur ce téléphone toutes les 5 secondes : rien n'est perdu si l'application se ferme. L'écran reste allumé pendant l'enregistrement.</p>
-  </section>` : `<div class="notice">L'enregistrement audio n'est pas possible sur ce navigateur.</div>`}
-  <h2 class="sec">Mes sermons</h2>
-  ${tous.length ? `<ul class="list" id="slist">${tous.map(s => `<li style="display:flex;gap:10px;align-items:flex-start"><a href="#/sermon/${s.id}" style="text-decoration:none;color:inherit;display:block;flex:1"><strong class="serif">${esc(s.eglise || "Sermon")}</strong> <span class="small muted">— ${esc(frDate(s.date))} · ${hms(s.duree)}</span><br>
-    <span class="small muted">${etapes(s)}</span></a>${BTN_SUPPR(s.id)}</li>`).join("")}</ul>` : `<div class="empty">Aucun sermon enregistré.</div>`}
+    ${ok ? `<p class="center" style="margin:14px 0 0"><button class="btn gros" id="sgo" disabled><svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" style="stroke:currentColor;fill:none;stroke-width:1.8;stroke-linecap:round"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0014 0M12 18v3"/></svg> Enregistrer le sermon</button></p>` : `<div class="notice small">L'enregistrement n'est pas possible sur ce navigateur : importez le fichier audio.</div>`}
+    <p class="center" style="margin:10px 0 0"><label class="btn ghost" id="simpL" aria-disabled="true">📁 Importer un enregistrement audio<input type="file" id="simp" accept="audio/*,video/mp4,.m4a,.mp3,.wav,.ogg,.opus,.webm,.aac,.amr,.3gp" hidden disabled></label></p>
+    <p class="small muted" style="margin:10px 0 0">Enregistrement : posez le téléphone sorti de la poche, micro tourné vers l'autel (ou près d'un haut-parleur). L'audio est sauvegardé toutes les 5 secondes et l'écran reste allumé.<br>Import : un fichier enregistré avec l'application Dictaphone du téléphone, par exemple.</p>
+    <p class="small" style="margin:8px 0 0"><button class="lien" id="schg">Ce n'est pas la bonne messe ? En choisir une autre</button></p>
+  </section>` : choix}
+  ${tous.length ? `<details class="sous" style="margin-top:18px"><summary>Sermons des messes précédentes (${tous.length})</summary><ul class="list" id="slist">${tous.map(s => `<li style="display:flex;gap:10px;align-items:flex-start"><a href="#/sermon/${s.id}" style="text-decoration:none;color:inherit;display:block;flex:1"><strong class="serif">${esc(s.eglise || "Sermon")}</strong> <span class="small muted">— ${esc(frDate(s.date))} · ${hms(s.duree)}</span><br>
+    <span class="small muted">${etapes(s)}</span></a>${BTN_SUPPR(s.id)}</li>`).join("")}</ul></details>` : ""}
   <details class="small" style="margin-top:18px"><summary class="muted">Où vont mes données ?</summary>${confidentialite()}</details>`;
   const sl = $("#slist", el);
   if (sl) brancherSuppression(sl, async sid => { try { await sdb.remove(sid); toast("Sermon supprimé (audio, transcription, analyses, notes)"); } catch { toast("Suppression impossible"); } sermon(el, []); });
-  if (!ok) return;
-  $("#sa", el).onchange = e => { $("#sgo", el).disabled = !e.target.checked; };
-  $("#sgo", el).onclick = async () => {
-    try { const nid = await demarrer({ eglise: $("#se", el).value.trim(), predicateur: $("#sp", el).value.trim() }); location.hash = "#/sermon/" + nid; }
+  $$("[data-eg]", el).forEach(b => b.onclick = async () => { try { await assisterMesse(el._eglises.get(b.dataset.eg)); toast("Messe enregistrée dans votre journal"); sermon(el, []); } catch { toast("Enregistrement impossible"); } });
+  if (!mc) return;
+  $("#schg", el).onclick = () => { store.prefs.setQuiet("messeEnCours", null); sermon(el, []); };
+  const imp = $("#simp", el), impL = $("#simpL", el);
+  $("#sa", el).onchange = e => { const v = e.target.checked; if ($("#sgo", el)) $("#sgo", el).disabled = !v; imp.disabled = !v; impL.setAttribute("aria-disabled", String(!v)); };
+  impL.addEventListener("click", e => { if (imp.disabled) { e.preventDefault(); toast("Cochez d'abord l'accord du prédicateur"); } });
+  const opts = () => ({ eglise: mc.eglise, egliseId: mc.egliseId || "", messeId: mc.id, predicateur: $("#sp", el).value.trim() });
+  if ($("#sgo", el)) $("#sgo", el).onclick = async () => {
+    try { const nid = await demarrer(opts()); location.hash = "#/sermon/" + nid; }
     catch (e) { aideMicro(el, e); }
   };
+  imp.onchange = async () => {
+    const f = imp.files && imp.files[0]; if (!f) return;
+    impL.textContent = "Import en cours…";
+    try { const nid = await importer(f, opts()); toast("Enregistrement importé"); location.hash = "#/sermon/" + nid; }
+    catch (e) { toast("Import impossible : " + (e?.message || e)); sermon(el, []); }
+  };
+}
+
+// Import d'un fichier audio enregistré ailleurs (Dictaphone…) : gardé tel quel sur l'appareil
+async function importer(f, opts) {
+  if (f.size > 400e6) throw new Error("fichier trop gros (400 Mo au maximum)");
+  try { await navigator.storage?.persist?.(); } catch {}
+  const url = URL.createObjectURL(f);
+  const duree = await new Promise(res => { const a = new Audio(); a.preload = "metadata"; a.onloadedmetadata = () => res(isFinite(a.duration) ? Math.round(a.duration) : 0); a.onerror = () => res(-1); a.src = url; setTimeout(() => res(0), 8000); });
+  URL.revokeObjectURL(url);
+  if (duree < 0) throw new Error("format audio non lu par ce navigateur");
+  const id = "s" + Date.now().toString(36);
+  const s = { id, date: today(), debut: new Date().toISOString(), ...opts, accord: true, mime: f.type || "audio/mp4", importe: f.name.slice(0, 120),
+    duree, enCours: false, transcription: [], notesTexte: "", ia: {}, passages: [] };
+  await sdb.save(s);
+  try { await sdb.addChunk(id, f); } catch (e) { await sdb.remove(id); throw new Error("stockage plein ?"); }
+  return id;
 }
 const etapes = s => [s.duree ? "🎧 audio" : "", s.transcription?.length ? "📝 transcrit" : "", s.ia?.plan?.texte ? "🗂 plan" : "", s.ia?.resume?.texte ? "📌 résumé" : "",
   (s.notesTexte || "").trim() || Object.values(s.mesNotes || {}).some(x => (x || "").trim()) || s.notes?.length ? "✎ notes" : "", s.ia?.approfondir?.texte ? "🔎 résumé de mes notes" : "", s.interrompu ? "⚠ enregistrement interrompu" : ""].filter(Boolean).join(" · ") || "—";
@@ -378,6 +424,7 @@ async function page(el, id) {
       <div class="voyant${R.pause ? " pause" : ""}" aria-hidden="true"></div>
       <div class="chrono" id="srTemps" aria-live="off">${hms(duree())}</div>
       <div class="niveau"><div id="srNiv"></div></div>
+      <p class="small" id="srAlerte" style="margin:6px 0 0;min-height:1.2em"></p>
       <div class="row" style="justify-content:center;margin-top:12px"><button class="btn ghost" id="srPause">${R.pause ? "▶ Reprendre" : "❚❚ Pause"}</button><button class="btn rouge" id="srFin">■ Arrêter et sauvegarder</button></div>
       <p class="small muted" style="margin:10px 0 0">Sauvegarde automatique toutes les 5 s. Vous pouvez écrire vos notes juste en dessous, ou utiliser d'autres pages de l'application : l'enregistrement continue (pastille rouge en bas de l'écran). Verrouiller l'écran ou changer d'application peut l'interrompre sur certains téléphones.</p>
     </div>` : blob ? `${s.interrompu ? `<div class="notice small">L'enregistrement s'est arrêté avant la fin (application fermée ou téléphone en veille). Tout ce qui avait été enregistré jusque-là est conservé.</div>` : ""}
@@ -425,7 +472,21 @@ async function page(el, id) {
   if (enregistrement) {
     $("#srPause", el).onclick = () => { basculerPause(); page(el, id); };
     $("#srFin", el).onclick = async e => { e.currentTarget.disabled = true; await terminer(); toast("Sermon sauvegardé"); page(el, id); };
-    const niv = () => { const n = document.getElementById("srNiv"); if (!n || !R.actif || !R.an) return; const d = new Uint8Array(R.an.fftSize); R.an.getByteTimeDomainData(d); let m = 0; for (const v of d) m = Math.max(m, Math.abs(v - 128)); n.style.width = (R.pause ? 0 : Math.min(100, m)) + "%"; rafId = requestAnimationFrame(niv); };
+    // niveau du son + alertes (sans traitements du téléphone, le niveau est naturellement plus bas : l'échelle est amplifiée)
+    R.fen ||= { debut: Date.now(), max: 0, sat: 0 };
+    const niv = () => {
+      const n = document.getElementById("srNiv"); if (!n || !R.actif || !R.an) return;
+      const d = new Uint8Array(R.an.fftSize); R.an.getByteTimeDomainData(d); let m = 0; for (const v of d) m = Math.max(m, Math.abs(v - 128));
+      n.style.width = (R.pause ? 0 : Math.min(100, Math.round(100 * Math.sqrt(m / 128)))) + "%";
+      if (!R.pause) { R.fen.max = Math.max(R.fen.max, m); if (m >= 127) R.fen.sat++; }
+      if (Date.now() - R.fen.debut > 15000) {
+        const a = document.getElementById("srAlerte");
+        if (a) a.innerHTML = R.pause ? "" : R.fen.sat > 20 ? "⚠ Son saturé : éloignez un peu le téléphone de la source."
+          : R.fen.max < 4 ? "⚠ Son très faible : sortez le téléphone de la poche, micro vers l'autel ou près d'un haut-parleur." : "✓ Le micro capte bien.";
+        R.fen = { debut: Date.now(), max: 0, sat: 0 };
+      }
+      rafId = requestAnimationFrame(niv);
+    };
     cancelAnimationFrame(rafId); niv();
     pastille();
   } else if (blob) brancherLecteur(el, s);
@@ -511,7 +572,7 @@ async function page(el, id) {
   $("#dJournal", el).onclick = async () => {
     const cur = await sdb.get(id); if (!cur) return;
     const mc = store.prefs.get("messeEnCours", null);
-    const jid = cur.journalId || (mc && mc.date === cur.date && store.get("journal", mc.id) ? mc.id : store.newId());
+    const jid = cur.journalId || (cur.messeId && store.get("journal", cur.messeId) ? cur.messeId : mc && mc.date === cur.date && store.get("journal", mc.id) ? mc.id : store.newId());
     const e = store.get("journal", jid) || { id: jid, date: cur.date, categorie: "Messe", eglise: cur.eglise, egliseId: "", notes: "", passages: "", reflexions: "", intentions: "" };
     const notesTxt = [cur.ia?.resume?.texte && "Résumé du sermon :\n" + cur.ia.resume.texte, cur.ia?.plan?.texte && "Plan détaillé :\n" + cur.ia.plan.texte].filter(Boolean).join("\n\n") || cur.compteRendu || e.notes || "";
     const refl = [mesNotesTexte(cur) !== "(aucune note)" && mesNotesTexte(cur), cur.ia?.approfondir?.texte && "Approfondissement :\n" + cur.ia.approfondir.texte].filter(Boolean).join("\n\n");
